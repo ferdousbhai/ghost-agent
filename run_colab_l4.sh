@@ -145,6 +145,7 @@ PYEOF
 
 echo "=== 6. Streaming reports, LoRA backup, and quantized GGUFs ==="
 "$COLAB_PY" "$SCRIPT_DIR/colab_stream_download.py" "$SESS" "content/ghost_agent/out/training_report.json" "$OUT/training_report.json"
+"$COLAB_PY" "$SCRIPT_DIR/colab_stream_download.py" "$SESS" "content/ghost_agent/out/eval40_baseline_Q4_K_M.json" "$OUT/eval40_baseline_Q4_K_M.json" || true
 "$COLAB_PY" "$SCRIPT_DIR/colab_stream_download.py" "$SESS" "content/ghost_agent/out/${SLUG}_lora.tar.gz" "$OUT/${SLUG}_lora.tar.gz"
 IFS=',' read -r -a Q_ARR <<< "$QUANTS"
 for q in "${Q_ARR[@]}"; do

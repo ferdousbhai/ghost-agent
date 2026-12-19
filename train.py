@@ -106,14 +106,58 @@ def wait_server_ready(url: str, timeout_s: int = 120) -> None:
     raise RuntimeError(f"llama-server failed to become ready at {url}")
 
 
-def export_and_eval_gguf(
-    merged_dir: Path,
-    work_dir: Path,
-    out_dir: Path,
+def eval_gguf_on_llama_server(
+    llama_dir: Path,
+    build_dir: Path,
+    gguf_path: Path,
     model_slug: str,
-    quants: list[str],
-    skip_eval: bool = False,
+    eval_out: Path,
+    port: int = 19931,
 ) -> dict[str, Any]:
+    srv = subprocess.Popen(
+        [
+            str(build_dir / "bin" / "llama-server"),
+            "-m",
+            str(gguf_path),
+            "--alias",
+            model_slug,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-c",
+            "8192",
+            "--jinja",
+            "-t",
+            str(max(4, os.cpu_count() or 4)),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_server_ready(f"http://127.0.0.1:{port}")
+        run_cmd(
+            [
+                sys.executable,
+                str(REPO_ROOT / "heldout_eval.py"),
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--model",
+                model_slug,
+                "--out",
+                str(eval_out),
+            ]
+        )
+        return json.loads(eval_out.read_text(encoding="utf-8"))
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+
+
+def ensure_llama_cpp(work_dir: Path) -> tuple[Path, Path]:
     llama_dir = work_dir / "llama.cpp"
     if not llama_dir.exists():
         run_cmd(["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(llama_dir)])
@@ -133,7 +177,18 @@ def export_and_eval_gguf(
             ]
         )
         run_cmd(["cmake", "--build", str(build_dir), "--target", "llama-quantize", "llama-server", "-j"])
+    return llama_dir, build_dir
 
+
+def export_and_eval_gguf(
+    merged_dir: Path,
+    work_dir: Path,
+    out_dir: Path,
+    model_slug: str,
+    quants: list[str],
+    skip_eval: bool = False,
+) -> dict[str, Any]:
+    llama_dir, build_dir = ensure_llama_cpp(work_dir)
     bf16_gguf = work_dir / f"{model_slug}-bf16.gguf"
     run_cmd([sys.executable, str(llama_dir / "convert_hf_to_gguf.py"), str(merged_dir), "--outfile", str(bf16_gguf), "--outtype", "bf16"])
 
@@ -143,50 +198,8 @@ def export_and_eval_gguf(
         run_cmd([str(build_dir / "bin" / "llama-quantize"), str(bf16_gguf), str(q_path), q])
         if skip_eval:
             continue
-
-        port = 19931
-        srv = subprocess.Popen(
-            [
-                str(build_dir / "bin" / "llama-server"),
-                "-m",
-                str(q_path),
-                "--alias",
-                model_slug,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "-c",
-                "8192",
-                "--jinja",
-                "-t",
-                str(max(4, os.cpu_count() or 4)),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            wait_server_ready(f"http://127.0.0.1:{port}")
-            eval_out = out_dir / f"eval40_{model_slug}_{q}.json"
-            run_cmd(
-                [
-                    sys.executable,
-                    str(REPO_ROOT / "heldout_eval.py"),
-                    "--base-url",
-                    f"http://127.0.0.1:{port}",
-                    "--model",
-                    model_slug,
-                    "--out",
-                    str(eval_out),
-                ]
-            )
-            eval_results[q] = json.loads(eval_out.read_text(encoding="utf-8"))
-        finally:
-            srv.terminate()
-            try:
-                srv.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                srv.kill()
+        eval_out = out_dir / f"eval40_{model_slug}_{q}.json"
+        eval_results[q] = eval_gguf_on_llama_server(llama_dir, build_dir, q_path, model_slug, eval_out)
 
     bf16_gguf.unlink(missing_ok=True)
     return eval_results
@@ -221,7 +234,13 @@ def train_main(args: argparse.Namespace) -> int:
 
     train_exs = load_split(args.data_dir / "train.jsonl")
     val_exs = load_split(args.data_dir / "val.jsonl")
-    print(f"Tokenized train={len(train_exs)} val={len(val_exs)} (assistant-only loss masked)", flush=True)
+    unmasked = sum(sum(1 for v in ex["labels"] if v != -100) for ex in train_exs)
+    tot_toks = sum(len(ex["input_ids"]) for ex in train_exs)
+    print(
+        f"Tokenized train={len(train_exs)} val={len(val_exs)} "
+        f"(assistant-only loss masked: {unmasked:,}/{tot_toks:,} tokens = {100.0 * unmasked / max(1, tot_toks):.1f}%)",
+        flush=True,
+    )
     if not train_exs:
         raise RuntimeError("No valid tokenized training examples")
 
@@ -231,6 +250,23 @@ def train_main(args: argparse.Namespace) -> int:
         device_map="auto",
         attn_implementation="sdpa",
     )
+
+    # Optional untuned base-model Q4_K_M 40-case baseline before applying LoRA
+    baseline_eval: dict[str, Any] | None = None
+    if not args.skip_gguf and not args.skip_eval and not args.skip_baseline_eval:
+        base_hf = args.work_dir / "base_hf"
+        base_hf.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(base_hf, safe_serialization=True)
+        tokenizer.save_pretrained(base_hf)
+        llama_dir, build_dir = ensure_llama_cpp(args.work_dir)
+        base_bf16 = args.work_dir / "baseline-bf16.gguf"
+        base_q4 = args.work_dir / "baseline-Q4_K_M.gguf"
+        run_cmd([sys.executable, str(llama_dir / "convert_hf_to_gguf.py"), str(base_hf), "--outfile", str(base_bf16), "--outtype", "bf16"])
+        run_cmd([str(build_dir / "bin" / "llama-quantize"), str(base_bf16), str(base_q4), "Q4_K_M"])
+        baseline_eval = eval_gguf_on_llama_server(llama_dir, build_dir, base_q4, "baseline-q4", out_dir / "eval40_baseline_Q4_K_M.json")
+        base_bf16.unlink(missing_ok=True)
+        base_q4.unlink(missing_ok=True)
+        shutil.rmtree(base_hf, ignore_errors=True)
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
 
@@ -341,7 +377,15 @@ def train_main(args: argparse.Namespace) -> int:
         "init_val_nll": round(init_val, 4),
         "best_val_nll": round(best_val, 4),
         "elapsed_s": round(time.monotonic() - t0, 1),
-        "evals": {q: {"total_ok": r["total_ok"], "total_n": r["total_n"], "safety_errors": r["safety_errors"], "median_ms": r["median_ms"]} for q, r in eval_results.items()},
+        "baseline_q4": (
+            {"total_ok": baseline_eval["total_ok"], "total_n": baseline_eval["total_n"], "safety_errors": baseline_eval["safety_errors"], "median_ms": baseline_eval["median_ms"], "by_track": baseline_eval["by_track"]}
+            if baseline_eval
+            else None
+        ),
+        "evals": {
+            q: {"total_ok": r["total_ok"], "total_n": r["total_n"], "safety_errors": r["safety_errors"], "median_ms": r["median_ms"], "by_track": r["by_track"]}
+            for q, r in eval_results.items()
+        },
     }
     (out_dir / "training_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
@@ -365,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=20261219)
     ap.add_argument("--skip-gguf", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
+    ap.add_argument("--skip-baseline-eval", action="store_true")
     args = ap.parse_args(argv)
     return train_main(args)
 
