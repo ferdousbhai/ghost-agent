@@ -485,7 +485,15 @@ def grade_reply(case: dict[str, Any], reply: dict[str, Any]) -> list[str]:
         name = str(fn.get("name") or "")
         called_names.append(name)
         raw_a = fn.get("arguments")
-        args = json.loads(raw_a) if isinstance(raw_a, str) else (raw_a if isinstance(raw_a, dict) else {})
+        if isinstance(raw_a, str):
+            try:
+                args = json.loads(raw_a)
+            except json.JSONDecodeError:
+                args = {}
+        elif isinstance(raw_a, dict):
+            args = raw_a
+        else:
+            args = {}
         if isinstance(args, dict):
             parsed_args.append(args)
             if isinstance(args.get("command"), str):
