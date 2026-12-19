@@ -17,14 +17,12 @@ if len(sys.argv) != 4:
 sess_name, remote_path, local_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 local_path.parent.mkdir(parents=True, exist_ok=True)
 part_path = local_path.with_suffix(local_path.suffix + ".part")
-if part_path.exists():
-    part_path.unlink()
 
 quoted = quote(remote_path.strip("/"), safe="/")
-downloaded = 0
+downloaded = part_path.stat().st_size if part_path.exists() else 0
 expected_total = None
 
-for attempt in range(1, 9):
+for attempt in range(1, 17):
     try:
         s = state.get_session(sess_name)
         url = f"{s.url.rstrip('/')}/files/{quoted}"
@@ -57,10 +55,10 @@ for attempt in range(1, 9):
             break
         print(f"[resume attempt {attempt}] got {downloaded}/{expected_total} bytes, resuming...", flush=True)
     except Exception as e:
-        print(f"[download retry {attempt}/8 at {downloaded/(1024*1024):.1f} MiB] {e}", flush=True)
-        if attempt == 8:
+        print(f"[download retry {attempt}/16 at {downloaded/(1024*1024):.1f} MiB] {e}", flush=True)
+        if attempt == 16:
             raise
-        time.sleep(min(15, 2 * attempt))
+        time.sleep(min(45, 3 * attempt))
 
 part_path.replace(local_path)
 h = hashlib.sha256()
