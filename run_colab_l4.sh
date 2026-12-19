@@ -97,7 +97,7 @@ timeout --kill-after=10 60 "${COLAB[@]}" exec -s "$SESS" --timeout 45 -f "$LAUNC
 
 echo "=== 5. Monitoring via stateless HTTPS + 4m kernel keepalive heartbeat ==="
 "$COLAB_PY" - "$SESS" "${COLAB_BIN:-$HOME/.local/bin/colab}" <<'PYEOF'
-import subprocess, sys, time, requests
+import re, subprocess, sys, time, requests
 from colab_cli.common import AuthProvider, state
 
 state.auth_provider = AuthProvider.ADC
@@ -141,8 +141,9 @@ while time.monotonic() - t0 < 7200:
         raise
     except Exception as e:
         consecutive_errs += 1
-        print(f"\n[monitor warn #{consecutive_errs}] {e}", flush=True)
-        if consecutive_errs >= 15:
+        msg = re.sub(r"colab-runtime-proxy-token=[^&\s'\"]+", "colab-runtime-proxy-token=REDACTED", str(e))
+        print(f"\n[monitor warn #{consecutive_errs}] {msg[:240]}", flush=True)
+        if consecutive_errs >= 90:
             raise SystemExit("Too many consecutive HTTPS monitor failures")
     time.sleep(20)
 else:
