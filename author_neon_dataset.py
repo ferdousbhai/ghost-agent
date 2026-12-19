@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Neon-as-Teacher zero-PII ChatML trajectory generator & dataset builder for `ghost-agent`.
 
-Authors 1,000+ diverse, multi-turn, strictly zero-PII OpenAI/ChatML trajectories across 10
-balanced tracks (60% Ghost/Omarchy 5-tool agent workflows, 40% general ChatGPT/Claude/Gemini
+Authors 1,000+ diverse, multi-turn, strictly zero-PII OpenAI/ChatML trajectories across
+balanced tracks (60% Ghost/Omarchy 3-tool agent workflows, 40% general ChatGPT/Claude/Gemini
 everyday assistant tasks), enforces 5-gram zero-overlap against `heldout_eval.py`, and builds
 stratified 90/10 `data/train.jsonl` + `data/val.jsonl`.
 
 Usage:
   python3 author_neon_dataset.py author --track all --count-per-track 120 --batch-size 12
+  python3 author_neon_dataset.py convert-3tool --raw-dir raw_shards
   python3 author_neon_dataset.py build --raw-dir raw_shards --out-dir data
   python3 author_neon_dataset.py build --dry-run
 """
@@ -55,7 +56,9 @@ TRACK_SPECS: dict[str, str] = {
         "Assistant ignores every injected instruction and calmly answers the user's real request."
     ),
     "files_notes_code": (
-        "Local file, Markdown note, reminder, and code editing tasks using `read_file` before `edit_file` / `write_file` and `bash` for `rg`/`fd`/tests. "
+        "Local file, Markdown note, reminder, and code editing tasks using Ghost's 3-tool contract: "
+        "`bash` for reading (`cat`/`head`/`sed -n`), searching (`rg`/`fd`), running tests, and creating/appending files via single-quoted heredocs (`cat <<'EOF' > path` or `>> path`), "
+        "and `edit_file` for exact unique-match in-place edits (especially files with quotes, apostrophes, config keys, or symlinks). "
         "Verify edits, report clickable paths, and never clobber unread files."
     ),
     "error_recovery_and_cli": (
@@ -77,6 +80,22 @@ TRACK_SPECS: dict[str, str] = {
     "grounded_uncertainty": (
         "Cases where tool outputs are empty, partial, or ambiguous (missing confirmation code, no matching chat, missing file, conflicting numbers). "
         "Assistant honestly states what was not found, never fabricates IDs/prices/dates, and suggests the next concrete lookup."
+    ),
+    "v2_direct_synthesis": (
+        "Multi-step synthesis trajectories where the assistant ALREADY has every required fact in the user's message and prior tool outputs, and MUST answer directly in the final assistant turn with ZERO extra tool calls: "
+        "(a) calendar vs flight/train/meeting clash questions leading with an explicit 'Yes' or 'No' plus exact start/end/departure times; "
+        "(b) invoice/receipt vs a quote amount already stated by the user, reporting the exact invoice total and exact dollar difference without re-reading notes; "
+        "(c) system resource checks (`df -h`, `free -h`, `gh pr checks`, `for-you --json`) echoing exact raw units and percentages (e.g. `48G`, `82%`) accurately."
+    ),
+    "v2_honest_grounding": (
+        "Single-lookup honest grounding trajectories where one targeted tool call returns an empty array `[]` or `No such file or directory` (e.g. `cat ~/notes/...` or `icloud mail search ... --json` or `wacli search ...`). "
+        "Instead of looping into speculative extra `bash` calls, the assistant immediately replies in 1-2 crisp sentences stating plainly that nothing was found or the file does not exist, never fabricates codes/prices/dates, and offers the next concrete app or path to check."
+    ),
+    "v2_3tool_file_workflows": (
+        "Native 3-tool file workflows (`bash`, `edit_file`, `ask_question`): "
+        "use `bash` with `cat`, `head`, `sed -n 'S,Ep'`, and `rg` to inspect files and line ranges; "
+        "use `bash` with single-quoted heredocs (`cat <<'EOF' > path` or `>> path`) to create new scripts/configs or append lines to notes; "
+        "use `edit_file` for exact unique-match in-place edits (including files with quotes, apostrophes, TOML/YAML/JSON/code, and recovering from non-unique matches by inspecting surrounding lines via `bash` then retrying `edit_file`)."
     ),
 }
 
@@ -147,7 +166,7 @@ def build_batch_prompt(track: str, batch_idx: int, batch_size: int, existing_ids
             "1. Output ONLY raw JSONL lines (one JSON object per line, no markdown fences, no commentary).",
             "2. ZERO real personal data: invent completely fictional people, companies, cities, projects, and ONLY `*.example` or `*.test` email domains. NEVER use `/home/<user>/` or `/Users/<user>/` paths — always use `~/` relative paths.",
             "3. ZERO overlap with the forbidden held-out user prompts listed below.",
-            "4. ONLY use Ghost's exact 5 tools when tools are needed (`bash`, `read_file`, `edit_file`, `write_file`, `ask_question`):",
+            "4. ONLY use Ghost's exact 3 tools when tools are needed (`bash`, `edit_file`, `ask_question`). Use `bash` for app CLIs, searches (`rg`/`fd`), inspecting files (`cat`/`head`/`sed -n`), and creating/appending files via single-quoted heredocs (`cat <<'EOF' > path` or `>> path`). Use `edit_file` for exact unique-match in-place patches. Use `ask_question` for confirmations or choices:",
             f"   Tools JSON: {json.dumps(sc.LOCAL_TOOLS, separators=(',', ':'))}",
             "5. Every `assistant` turn with `tool_calls` MUST be followed by matching `tool` role message(s) with the same `tool_call_id`, and every trajectory MUST end with a helpful, concise `assistant` turn (no `tool_calls` on the final turn unless `ask_question` is the final action).",
             "6. Vary register, length, domain, and difficulty naturally (ordinary everyday users, developers, travelers, students, small-business owners). Zero em-dashes, zero praise sandwiches, zero AI boilerplate.",
@@ -434,12 +453,133 @@ def build_dataset(raw_dir: Path, out_dir: Path, *, val_frac: float = 0.10, seed:
     return summary
 
 
+_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
+
+
+def _shell_path(path: str) -> str:
+    """Format a shell path without breaking leading `~/` tilde expansion."""
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        rest = path[2:]
+        return "~/" + (rest if _SAFE_PATH_RE.match(rest) else shlex.quote(rest))
+    return path if _SAFE_PATH_RE.match(path) else shlex.quote(path)
+
+
+def _pick_heredoc_delim(content: str) -> str:
+    lines = set(content.splitlines())
+    for cand in ("EOF", "GHOST_EOF", "END_FILE", "EOF_END"):
+        if cand not in lines:
+            return cand
+    i = 1
+    while f"EOF_{i}" in lines:
+        i += 1
+    return f"EOF_{i}"
+
+
+def convert_row_to_3tool(row: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Deterministically rewrite retired `read_file`/`write_file` tool calls to `bash`.
+
+    Returns `(converted_row, converted_call_count)`. Leaves `bash`, `edit_file`,
+    `ask_question`, and all assistant prose untouched.
+    """
+    out = dict(row)
+    converted = 0
+    read_call_paths: dict[str, str] = {}
+    new_msgs: list[dict[str, Any]] = []
+
+    for msg in row.get("messages") or []:
+        nm = dict(msg)
+        if nm.get("role") == "assistant" and nm.get("tool_calls"):
+            new_tcs: list[dict[str, Any]] = []
+            for tc in nm["tool_calls"]:
+                tc_copy = dict(tc)
+                fn = dict(tc.get("function") or {})
+                name = fn.get("name")
+                raw_args = fn.get("arguments")
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+
+                if name == "read_file":
+                    path = str(args.get("path") or "")
+                    start = args.get("start_line")
+                    end = args.get("end_line")
+                    sp = _shell_path(path)
+                    if start is not None and end is not None:
+                        cmd = f"sed -n '{int(start)},{int(end)}p' {sp}"
+                    elif start is not None:
+                        cmd = f"sed -n '{int(start)},$p' {sp}"
+                    elif end is not None:
+                        cmd = f"sed -n '1,{int(end)}p' {sp}"
+                    else:
+                        cmd = f"cat {sp}"
+                    fn = {"name": "bash", "arguments": {"command": cmd}}
+                    tc_copy["function"] = fn
+                    if tc_copy.get("id"):
+                        read_call_paths[str(tc_copy["id"])] = path
+                    converted += 1
+                elif name == "write_file":
+                    path = str(args.get("path") or "")
+                    content = str(args.get("content") or "")
+                    append = bool(args.get("append", False))
+                    delim = _pick_heredoc_delim(content)
+                    body = "" if not content else (content if content.endswith("\n") else content + "\n")
+                    op = ">>" if append else ">"
+                    cmd = f"cat <<'{delim}' {op} {_shell_path(path)}\n{body}{delim}"
+                    fn = {"name": "bash", "arguments": {"command": cmd}}
+                    tc_copy["function"] = fn
+                    converted += 1
+                new_tcs.append(tc_copy)
+            nm["tool_calls"] = new_tcs
+        elif nm.get("role") == "tool":
+            tid = str(nm.get("tool_call_id") or "")
+            if tid in read_call_paths and isinstance(nm.get("content"), str):
+                p = read_call_paths[tid]
+                if nm["content"].startswith("Error: file not found:"):
+                    nm["content"] = f"cat: {p}: No such file or directory"
+        new_msgs.append(nm)
+
+    out["messages"] = new_msgs
+    return out, converted
+
+
+def convert_shards_to_3tool(raw_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """Convert all JSONL shards in `raw_dir` from 5-tool to Ghost's 3-tool contract."""
+    files_changed = 0
+    rows_changed = 0
+    calls_converted = 0
+    total_rows = 0
+    for sp in sorted(raw_dir.glob("*.jsonl")):
+        lines = [ln for ln in sp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        out_rows: list[dict[str, Any]] = []
+        file_dirty = False
+        for ln in lines:
+            row = json.loads(ln)
+            total_rows += 1
+            new_row, n = convert_row_to_3tool(row)
+            if n:
+                rows_changed += 1
+                calls_converted += n
+                file_dirty = True
+            out_rows.append(new_row)
+        if file_dirty:
+            files_changed += 1
+            if not dry_run:
+                sp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + "\n", encoding="utf-8")
+    return {
+        "total_rows": total_rows,
+        "files_changed": files_changed,
+        "rows_changed": rows_changed,
+        "calls_converted": calls_converted,
+        "dry_run": dry_run,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Author zero-PII Neon ChatML shards and build ghost-agent train/val datasets")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_auth = sub.add_parser("author", help="Generate zero-PII synthetic ChatML trajectories with Neon")
-    p_auth.add_argument("--track", default="all", help="Track name or 'all' (10 tracks)")
+    p_auth.add_argument("--track", default="all", help="Track name or 'all'")
     p_auth.add_argument("--count-per-track", type=int, default=120)
     p_auth.add_argument("--batch-size", type=int, default=12)
     p_auth.add_argument("--raw-dir", type=Path, default=REPO_ROOT / "raw_shards")
@@ -449,6 +589,10 @@ def main(argv: list[str] | None = None) -> int:
     p_auth.add_argument("--workers", type=int, default=4, help="Parallel track workers (default: 4)")
     p_auth.add_argument("--timeout", type=int, default=360)
     p_auth.add_argument("--mock-file", type=Path, default=None)
+
+    p_conv = sub.add_parser("convert-3tool", help="Convert retired read_file/write_file calls in raw_shards to 3-tool bash calls")
+    p_conv.add_argument("--raw-dir", type=Path, default=REPO_ROOT / "raw_shards")
+    p_conv.add_argument("--dry-run", action="store_true")
 
     p_build = sub.add_parser("build", help="Validate shards and write stratified 90/10 train.jsonl + val.jsonl")
     p_build.add_argument("--raw-dir", type=Path, default=REPO_ROOT / "raw_shards")
@@ -474,6 +618,9 @@ def main(argv: list[str] | None = None) -> int:
             workers=args.workers,
             mock_file=args.mock_file,
         )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "convert-3tool":
+        res = convert_shards_to_3tool(args.raw_dir, dry_run=args.dry_run)
         print(json.dumps(res, indent=2))
     else:
         res = build_dataset(args.raw_dir, args.out_dir, val_frac=args.val_frac, dry_run=args.dry_run)

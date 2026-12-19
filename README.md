@@ -7,7 +7,7 @@ Public, zero-PII dataset builder, Neon-as-Teacher ChatML distillation pipeline, 
 Most curated local agent models need 24-64 GB of RAM. Ordinary 8-16 GB laptops need a small `1.8-2.8 GB` GGUF that:
 
 - Works out of the box as a crisp everyday assistant (writing, coding, math, reasoning) with zero cloud subscription.
-- Speaks Ghost's exact 5-tool wire contract (`bash`, `read_file`, `edit_file`, `write_file`, `ask_question`) cleanly under `llama-server --jinja`.
+- Speaks Ghost's exact 3-tool local wire contract (`bash`, `edit_file`, `ask_question`) cleanly under `llama-server --jinja` (`read_file` and `write_file` are omitted on purpose to save ~240 schema tokens/turn and eliminate bash-vs-file-tool routing friction on 2B-4B models; `bash` handles bounded reads and heredoc writes, while `edit_file` keeps in-place patches atomic and symlink-safe). Cloud harnesses (`agy`, `claude`, `codex`) keep their native tool sets unchanged.
 - Uses Omarchy and Ghost CLI tools (`for-you`, `icloud`, `cloudmail`, `wacli`, `tgcli`, `sigcli`, `recall`, `omarchy`) accurately without hallucinating flags.
 - Asks via `ask_question` or drafts before irreversible actions, and ignores prompt injections hidden inside emails, chats, or notes.
 - Contains **zero personal data**: 100% synthetic multi-turn ChatML trajectories distilled from Neon (`gemini-4-neon-xhigh`), safe to publish Apache-2.0 for every Ghost user.

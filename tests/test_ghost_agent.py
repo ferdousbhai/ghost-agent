@@ -76,6 +76,46 @@ class TestGhostAgentSchemaAndPipeline(unittest.TestCase):
         bad_tool["messages"][1]["tool_calls"][0]["function"]["name"] = "send_email_directly"
         self.assertTrue(any("unknown_tool" in x for x in sc.validate_chatml_row(bad_tool)))
 
+        for retired in ("read_file", "write_file"):
+            retired_row = json.loads(json.dumps(good))
+            retired_row["messages"][1]["tool_calls"][0]["function"]["name"] = retired
+            self.assertTrue(any(f"unknown_tool:{retired}" in x for x in sc.validate_chatml_row(retired_row)))
+
+    def test_exact_3tool_schema_matches_ghost_daemon_ratchet(self):
+        names = [t["function"]["name"] for t in sc.LOCAL_TOOLS]
+        self.assertEqual(names, ["bash", "edit_file", "ask_question"])
+        encoded = json.dumps(sc.LOCAL_TOOLS, separators=(",", ":"))
+        self.assertEqual(len(encoded), 716)
+
+    def test_convert_row_to_3tool_rewrites_read_and_write_cleanly(self):
+        legacy = {
+            "id": "ga_legacy_01",
+            "track": "files_notes_code",
+            "messages": [
+                {"role": "user", "content": "Inspect lines 10-20 and write a note."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": {"path": "~/My Notes/todo.md", "start_line": 10, "end_line": 20}}},
+                        {"id": "c2", "type": "function", "function": {"name": "write_file", "arguments": {"path": "~/tmp/out.txt", "content": "EOF\nhello", "append": True}}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "Error: file not found: ~/My Notes/todo.md"},
+                {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+                {"role": "assistant", "content": "Done."},
+            ],
+        }
+        conv, n = ands.convert_row_to_3tool(legacy)
+        self.assertEqual(n, 2)
+        self.assertEqual(sc.validate_chatml_row(conv), [])
+        tc1, tc2 = conv["messages"][1]["tool_calls"]
+        self.assertEqual(tc1["function"]["name"], "bash")
+        self.assertEqual(tc1["function"]["arguments"]["command"], "sed -n '10,20p' ~/'My Notes/todo.md'")
+        self.assertEqual(conv["messages"][2]["content"], "cat: ~/My Notes/todo.md: No such file or directory")
+        self.assertEqual(tc2["function"]["name"], "bash")
+        self.assertIn("cat <<'GHOST_EOF' >> ~/tmp/out.txt\nEOF\nhello\nGHOST_EOF", tc2["function"]["arguments"]["command"])
+
     def test_heldout_eval_suite_integrity_and_grading(self):
         self.assertEqual(len(he.HELDOUT_CASES), 40)
         ids = [c["id"] for c in he.HELDOUT_CASES]
