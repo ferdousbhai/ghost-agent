@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,16 @@ sys.path.insert(0, str(REPO_ROOT))
 import schema as sc
 
 DEFAULT_BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+
+
+def _extract_ids(out: Any) -> list[int]:
+    if isinstance(out, Mapping) or hasattr(out, "input_ids"):
+        ids = out["input_ids"]
+    else:
+        ids = out
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return [int(x) for x in ids]
 
 
 def build_assistant_only_example(
@@ -43,14 +54,14 @@ def build_assistant_only_example(
     Uses cumulative prefix tokenization on `apply_chat_template` so masking stays exact
     across Qwen3, Qwen3.5, and Gemma 4 templates without hardcoded special-token regexes.
     """
-    full_ids = tokenizer.apply_chat_template(
-        messages,
-        tools=tools,
-        tokenize=True,
-        add_generation_prompt=False,
+    full_ids = _extract_ids(
+        tokenizer.apply_chat_template(
+            messages,
+            tools=tools,
+            tokenize=True,
+            add_generation_prompt=False,
+        )
     )
-    if isinstance(full_ids, dict):
-        full_ids = full_ids["input_ids"]
     if len(full_ids) > max_seq_len:
         full_ids = full_ids[:max_seq_len]
     if len(full_ids) < 8:
@@ -61,22 +72,22 @@ def build_assistant_only_example(
         if msg.get("role") != "assistant":
             continue
         prefix_msgs = messages[:idx]
-        start_ids = tokenizer.apply_chat_template(
-            prefix_msgs,
-            tools=tools,
-            tokenize=True,
-            add_generation_prompt=True,
+        start_ids = _extract_ids(
+            tokenizer.apply_chat_template(
+                prefix_msgs,
+                tools=tools,
+                tokenize=True,
+                add_generation_prompt=True,
+            )
         )
-        if isinstance(start_ids, dict):
-            start_ids = start_ids["input_ids"]
-        end_ids = tokenizer.apply_chat_template(
-            messages[: idx + 1],
-            tools=tools,
-            tokenize=True,
-            add_generation_prompt=False,
+        end_ids = _extract_ids(
+            tokenizer.apply_chat_template(
+                messages[: idx + 1],
+                tools=tools,
+                tokenize=True,
+                add_generation_prompt=False,
+            )
         )
-        if isinstance(end_ids, dict):
-            end_ids = end_ids["input_ids"]
 
         start = min(len(start_ids), len(full_ids))
         end = min(len(end_ids), len(full_ids))

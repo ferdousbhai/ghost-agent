@@ -18,6 +18,20 @@ import schema as sc
 import train as tr
 
 
+class _FakeBatchEncoding:
+    """Mimics transformers 5.x BatchEncoding (Mapping/attribute, NOT plain dict)."""
+
+    def __init__(self, ids: list[int]):
+        self.input_ids = ids
+        self.attention_mask = [1] * len(ids)
+
+    def __getitem__(self, key: str):
+        return getattr(self, key)
+
+    def __len__(self) -> int:
+        return 2
+
+
 class _FakeTokenizer:
     """Minimal deterministic tokenizer supporting apply_chat_template for masking unit tests."""
 
@@ -31,7 +45,7 @@ class _FakeTokenizer:
             chunks.append(99)  # EOT
         if add_generation_prompt:
             chunks.append(30)
-        return chunks
+        return _FakeBatchEncoding(chunks)
 
 
 class TestGhostAgentSchemaAndPipeline(unittest.TestCase):
