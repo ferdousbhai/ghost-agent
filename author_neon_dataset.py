@@ -178,7 +178,7 @@ def call_openai_teacher(
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/v1/chat/completions" if not url.endswith("/v1") else "/chat/completions"
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {
@@ -190,6 +190,8 @@ def call_openai_teacher(
         "temperature": 0.7,
         "max_tokens": 8192,
     }
+    if "inkling" in model.lower():
+        payload["reasoning_effort"] = "low"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

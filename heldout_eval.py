@@ -555,13 +555,15 @@ def call_openai_chat(base_url: str, model: str, messages: list[dict[str, Any]], 
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/v1/chat/completions" if not url.endswith("/v1") else "/chat/completions"
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "system", "content": sc.DEFAULT_SYSTEM_PROMPT}] + messages,
         "tools": sc.LOCAL_TOOLS,
         "temperature": 0.0,
         "max_tokens": 512,
     }
+    if "inkling" in model.lower():
+        payload["reasoning_effort"] = "low"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
