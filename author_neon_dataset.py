@@ -23,6 +23,7 @@ import re
 import shlex
 import subprocess
 import sys
+import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -165,6 +166,39 @@ def parse_jsonl_text(text: str) -> list[dict[str, Any]]:
     return rows
 
 
+def call_openai_teacher(
+    prompt: str,
+    *,
+    base_url: str,
+    model: str,
+    api_key: str = "",
+    timeout_secs: int = 360,
+) -> str:
+    """Invoke any OpenAI-compatible Apache-2.0 open-weight teacher (e.g. Gemma 4 27B / Qwen3.5 27B on GCP)."""
+    url = base_url.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/v1/chat/completions" if not url.endswith("/v1") else "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a synthetic dataset teacher. Output ONLY raw valid JSONL lines matching the requested schema. No markdown fences or prose.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.7,
+        "max_tokens": 8192,
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+        data = json.loads(resp.read())
+    return str(data["choices"][0]["message"]["content"] or "")
+
+
 def author_tracks(
     tracks: list[str],
     *,
@@ -173,6 +207,8 @@ def author_tracks(
     batch_size: int,
     model: str,
     timeout_secs: int,
+    teacher_url: str = "",
+    teacher_api_key: str = "",
     mock_file: Path | None = None,
 ) -> dict[str, Any]:
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -201,6 +237,14 @@ def author_tracks(
             prompt = build_batch_prompt(track, batch_idx, need, seen_ids)
             if mock_file is not None:
                 out_text = mock_file.read_text(encoding="utf-8")
+            elif teacher_url:
+                out_text = call_openai_teacher(
+                    prompt,
+                    base_url=teacher_url,
+                    model=model,
+                    api_key=teacher_api_key,
+                    timeout_secs=timeout_secs,
+                )
             else:
                 proc = subprocess.run(
                     build_neon_cmd(prompt, model=model, timeout_secs=timeout_secs),
@@ -334,7 +378,9 @@ def main(argv: list[str] | None = None) -> int:
     p_auth.add_argument("--count-per-track", type=int, default=120)
     p_auth.add_argument("--batch-size", type=int, default=12)
     p_auth.add_argument("--raw-dir", type=Path, default=REPO_ROOT / "raw_shards")
-    p_auth.add_argument("--model", default=DEFAULT_NEON_MODEL)
+    p_auth.add_argument("--model", default=DEFAULT_NEON_MODEL, help="Teacher model ID (open-weight model ID when --teacher-url is set, else agy model)")
+    p_auth.add_argument("--teacher-url", default=os.environ.get("GHOST_AGENT_TEACHER_URL", ""), help="OpenAI-compatible endpoint for an Apache-2.0 open-weight teacher (e.g. Gemma-4-27B / Qwen3.5-27B on GCP)")
+    p_auth.add_argument("--teacher-api-key", default=os.environ.get("GHOST_AGENT_TEACHER_API_KEY", ""), help="Optional bearer token for --teacher-url")
     p_auth.add_argument("--timeout", type=int, default=360)
     p_auth.add_argument("--mock-file", type=Path, default=None)
 
@@ -357,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             model=args.model,
             timeout_secs=args.timeout,
+            teacher_url=args.teacher_url,
+            teacher_api_key=args.teacher_api_key,
             mock_file=args.mock_file,
         )
         print(json.dumps(res, indent=2))

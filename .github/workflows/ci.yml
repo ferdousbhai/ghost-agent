@@ -16,7 +16,7 @@ jobs:
       - name: Syntax & shell checks
         run: |
           python3 -m py_compile ./*.py tests/*.py
-          bash -n run_colab_l4.sh
+          bash -n run_colab_l4.sh run_gcp_l4.sh
       - name: Dry-run dataset validation
         run: python3 author_neon_dataset.py build --dry-run
       - name: Run unit tests

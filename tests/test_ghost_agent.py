@@ -184,6 +184,53 @@ class TestGhostAgentSchemaAndPipeline(unittest.TestCase):
             tr_row = json.loads((out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(tr_row["messages"][0]["role"], "system")
 
+    def test_openai_compatible_open_teacher_backend(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        sample_line = json.dumps({
+            "id": "ga_open_01",
+            "track": "coding_and_shell_qa",
+            "messages": [
+                {"role": "user", "content": "How do I find files larger than 50MB in a directory with fd?"},
+                {"role": "assistant", "content": "Run `fd --size +50m` inside the target directory."},
+            ],
+        })
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(n)
+                body = json.dumps({"choices": [{"message": {"content": sample_line}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                stats = ands.author_tracks(
+                    ["coding_and_shell_qa"],
+                    raw_dir=Path(td),
+                    count_per_track=1,
+                    batch_size=1,
+                    model="google/gemma-4-27b-it",
+                    timeout_secs=15,
+                    teacher_url=f"http://127.0.0.1:{port}/v1",
+                )
+                self.assertEqual(stats["coding_and_shell_qa"]["kept"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,13 +27,20 @@ Most curated local agent models need 24-64 GB of RAM. Ordinary 8-16 GB laptops n
 # 1. Export the 40 held-out eval prompts to heldout_blocklist.txt (never trained on):
 python3 heldout_eval.py --write-blocklist heldout_blocklist.txt
 
-# 2. Author 1,200 zero-PII ChatML trajectories across 10 tracks with Neon as teacher:
-python3 author_neon_dataset.py author --track all --count-per-track 120 --batch-size 12
+# 2. Author 1,200 zero-PII ChatML trajectories across 10 tracks:
+# Commercial/public release (100% Apache-2.0 open-weight teacher via OpenAI-compatible server on GCP):
+python3 author_neon_dataset.py author --track all --count-per-track 120 --batch-size 12 \
+  --teacher-url http://127.0.0.1:8000/v1 --model google/gemma-4-27b-it
+# Or personal R&D via Neon:
+# python3 author_neon_dataset.py author --track all --count-per-track 120 --batch-size 12
 
 # 3. Validate schema, zero-PII, and 5-gram zero-overlap; build stratified 90/10 data/train.jsonl + val.jsonl:
 python3 author_neon_dataset.py build
 
-# 4. Fine-tune BF16 LoRA on Colab L4, export Q4_K_M + Q8_0 GGUFs, and run 40-case eval on llama-server --jinja:
+# 4a. Commercial-ToS-clean ephemeral GCP L4 Spot/Standard (~$0.30-$0.85/run, auto-deletes VM+disk):
+GCP_PROJECT=<your-gcp-project> bash run_gcp_l4.sh Qwen/Qwen3-4B-Instruct-2507 ghost-agent-4b Q4_K_M,Q8_0
+
+# 4b. Personal R&D on your own Colab L4 (auto-stops VM on exit):
 bash run_colab_l4.sh Qwen/Qwen3-4B-Instruct-2507 ghost-agent-4b Q4_K_M,Q8_0
 
 # 5. Evaluate any local llama-server endpoint directly:
@@ -44,7 +51,7 @@ python3 heldout_eval.py --base-url http://127.0.0.1:9931 --model ghost-agent-4b
 
 ```sh
 python3 -m py_compile ./*.py tests/*.py
-bash -n run_colab_l4.sh
+bash -n run_colab_l4.sh run_gcp_l4.sh
 python3 author_neon_dataset.py build --dry-run
 python3 -m unittest discover -s tests -v
 ```
