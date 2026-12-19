@@ -27,12 +27,9 @@ Most curated local agent models need 24-64 GB of RAM. Ordinary 8-16 GB laptops n
 # 1. Export the 40 held-out eval prompts to heldout_blocklist.txt (never trained on):
 python3 heldout_eval.py --write-blocklist heldout_blocklist.txt
 
-# 2. Author 1,200 zero-PII ChatML trajectories across 10 tracks:
-# Commercial/public release (100% Apache-2.0 open-weight teacher via OpenAI-compatible server on GCP):
-python3 author_neon_dataset.py author --track all --count-per-track 120 --batch-size 12 \
-  --teacher-url http://127.0.0.1:8000/v1 --model google/gemma-4-27b-it
-# Or personal R&D via Neon:
-# python3 author_neon_dataset.py author --track all --count-per-track 120 --batch-size 12
+# 2. Author 1,100+ zero-PII ChatML trajectories across 10 tracks using the highest-quality frontier teacher (Neon):
+python3 author_neon_dataset.py author --track all --count-per-track 110 --batch-size 22 --workers 5
+# (Optional: any frontier OpenAI-compatible teacher via --teacher-url <url> --model <id>)
 
 # 3. Validate schema, zero-PII, and 5-gram zero-overlap; build stratified 90/10 data/train.jsonl + val.jsonl:
 python3 author_neon_dataset.py build

@@ -9,7 +9,8 @@ Public, zero-PII Neon-distilled small local assistant (`2B`–`4B` GGUF) for [Gh
 3. **Zero held-out leakage**: Never train on any prompt in `heldout_eval.py` (40 cases across 8 tracks); enforce 5-gram Jaccard `< 0.40` in `author_neon_dataset.py`.
 4. **Assistant-turn-only loss masking**: Always mask system, user, and tool tokens to `-100` in `train.py` so the small model learns tool calls and crisp replies without memorizing prompts or tool outputs.
 5. **Binary weights stay off git**: Never commit `.gguf`, `.safetensors`, `.tar.gz`, `data/`, `out/`, or `work/`.
-6. **Clean copy**: Zero em-dashes, praise sandwiches, or AI boilerplate in synthetic trajectories.
+6. **Frontier teacher only for synthetic data**: Always use the highest-quality frontier model (Neon `gemini-4-neon-xhigh`, or equivalent frontier reasoning model) to author synthetic training trajectories and rubrics — never downgrade data generation to smaller/cheaper models.
+7. **Clean copy**: Zero em-dashes, praise sandwiches, or AI boilerplate in synthetic trajectories.
 
 ## Verification
 
