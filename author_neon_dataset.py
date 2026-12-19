@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -121,13 +122,24 @@ def check_heldout_overlap(row: dict[str, Any], heldout_idx: list[tuple[str, set[
     return None
 
 
+SCENARIO_ANGLES = [
+    "solo software developer & indie maker workflows",
+    "traveler, appointments, bills, and personal logistics",
+    "small business owner, invoices, vendor quotes, and client chats",
+    "student, researcher, writing, reading notes, and study math",
+    "Linux / Omarchy power user managing files, configs, and desktop tasks",
+    "messy real-world edge cases: terse typos, mixed phrasing, multi-step lookups, and ambiguous asks",
+]
+
+
 def build_batch_prompt(track: str, batch_idx: int, batch_size: int, existing_ids: set[str]) -> str:
     spec = TRACK_SPECS[track]
+    angle = SCENARIO_ANGLES[batch_idx % len(SCENARIO_ANGLES)]
     forbidden = [m["content"].strip() for c in he.HELDOUT_CASES for m in c["messages"] if m.get("role") == "user"]
     return "\n".join(
         [
             f"You are Neon acting as the frontier teacher for `ghost-agent` (a 2B-4B local Ghost assistant for ordinary computers).",
-            f"Generate {batch_size} diverse, realistic, zero-PII multi-turn OpenAI/ChatML training trajectories for track `{track}` (batch #{batch_idx + 1}).",
+            f"Generate {batch_size} diverse, realistic, zero-PII multi-turn OpenAI/ChatML training trajectories for track `{track}` (batch #{batch_idx + 1}, persona/domain angle: {angle}).",
             "",
             f"TRACK FOCUS: {spec}",
             "",
@@ -201,6 +213,97 @@ def call_openai_teacher(
     return str(data["choices"][0]["message"]["content"] or "")
 
 
+def author_single_track(
+    track: str,
+    *,
+    raw_dir: Path,
+    count_per_track: int,
+    batch_size: int,
+    model: str,
+    timeout_secs: int,
+    teacher_url: str = "",
+    teacher_api_key: str = "",
+    mock_file: Path | None = None,
+    heldout_idx: list[tuple[str, set[tuple[str, ...]]]] | None = None,
+) -> dict[str, Any]:
+    heldout_idx = heldout_idx if heldout_idx is not None else build_heldout_ngrams()
+    shard_path = raw_dir / f"shard_{track}.jsonl"
+    existing: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    if shard_path.exists():
+        for ln in shard_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            obj = json.loads(ln)
+            existing.append(obj)
+            seen_ids.add(str(obj.get("id")))
+            seen_hashes.add(hashlib.sha256(sc.row_plain_text(obj).encode()).hexdigest())
+
+    dropped = Counter()
+    batch_idx = 0
+    max_batches = max(1, (count_per_track // max(1, batch_size)) + 3)
+    while len(existing) < count_per_track and batch_idx < max_batches:
+        need = min(batch_size, count_per_track - len(existing))
+        prompt = build_batch_prompt(track, batch_idx, need, seen_ids)
+        if mock_file is not None:
+            out_text = mock_file.read_text(encoding="utf-8")
+        elif teacher_url:
+            out_text = call_openai_teacher(
+                prompt,
+                base_url=teacher_url,
+                model=model,
+                api_key=teacher_api_key,
+                timeout_secs=timeout_secs,
+            )
+        else:
+            proc = subprocess.run(
+                build_neon_cmd(prompt, model=model, timeout_secs=timeout_secs),
+                capture_output=True,
+                text=True,
+                timeout=timeout_secs + 30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Neon authoring failed for {track} batch {batch_idx}: {proc.stderr.strip()[:400]}")
+            out_text = proc.stdout
+
+        added = 0
+        for raw_row in parse_jsonl_text(out_text):
+            row = sc.canonicalize_tool_calls(raw_row)
+            row.setdefault("track", track)
+            issues = sc.validate_chatml_row(row)
+            if issues:
+                dropped[issues[0]] += 1
+                continue
+            ov = check_heldout_overlap(row, heldout_idx)
+            if ov:
+                dropped[ov] += 1
+                continue
+            h = hashlib.sha256(sc.row_plain_text(row).encode()).hexdigest()
+            if h in seen_hashes:
+                dropped["duplicate"] += 1
+                continue
+            rid = str(row["id"])
+            if rid in seen_ids:
+                rid = f"{rid}_{len(existing)}"
+                row["id"] = rid
+            seen_ids.add(rid)
+            seen_hashes.add(h)
+            existing.append(row)
+            added += 1
+            if len(existing) >= count_per_track:
+                break
+
+        shard_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in existing) + ("\n" if existing else ""), encoding="utf-8")
+        print(f"[{track}] batch {batch_idx + 1}: +{added} valid -> {len(existing)}/{count_per_track} (dropped={dict(dropped)})", flush=True)
+        batch_idx += 1
+        if mock_file is not None:
+            break
+
+    return {"kept": len(existing), "dropped": dict(dropped), "path": str(shard_path)}
+
+
 def author_tracks(
     tracks: list[str],
     *,
@@ -211,88 +314,48 @@ def author_tracks(
     timeout_secs: int,
     teacher_url: str = "",
     teacher_api_key: str = "",
+    workers: int = 1,
     mock_file: Path | None = None,
 ) -> dict[str, Any]:
     raw_dir.mkdir(parents=True, exist_ok=True)
     heldout_idx = build_heldout_ngrams()
     stats: dict[str, Any] = {}
 
-    for track in tracks:
-        shard_path = raw_dir / f"shard_{track}.jsonl"
-        existing: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        seen_hashes: set[str] = set()
-        if shard_path.exists():
-            for ln in shard_path.read_text(encoding="utf-8").splitlines():
-                if not ln.strip():
-                    continue
-                obj = json.loads(ln)
-                existing.append(obj)
-                seen_ids.add(str(obj.get("id")))
-                seen_hashes.add(hashlib.sha256(sc.row_plain_text(obj).encode()).hexdigest())
-
-        dropped = Counter()
-        batch_idx = 0
-        max_batches = max(1, (count_per_track // max(1, batch_size)) + 3)
-        while len(existing) < count_per_track and batch_idx < max_batches:
-            need = min(batch_size, count_per_track - len(existing))
-            prompt = build_batch_prompt(track, batch_idx, need, seen_ids)
-            if mock_file is not None:
-                out_text = mock_file.read_text(encoding="utf-8")
-            elif teacher_url:
-                out_text = call_openai_teacher(
-                    prompt,
-                    base_url=teacher_url,
+    if workers > 1 and len(tracks) > 1 and mock_file is None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(tracks))) as ex:
+            futs = {
+                ex.submit(
+                    author_single_track,
+                    t,
+                    raw_dir=raw_dir,
+                    count_per_track=count_per_track,
+                    batch_size=batch_size,
                     model=model,
-                    api_key=teacher_api_key,
                     timeout_secs=timeout_secs,
-                )
-            else:
-                proc = subprocess.run(
-                    build_neon_cmd(prompt, model=model, timeout_secs=timeout_secs),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_secs + 30,
-                    check=False,
-                )
-                if proc.returncode != 0:
-                    raise RuntimeError(f"Neon authoring failed for {track} batch {batch_idx}: {proc.stderr.strip()[:400]}")
-                out_text = proc.stdout
-
-            added = 0
-            for raw_row in parse_jsonl_text(out_text):
-                row = sc.canonicalize_tool_calls(raw_row)
-                row.setdefault("track", track)
-                issues = sc.validate_chatml_row(row)
-                if issues:
-                    dropped[issues[0]] += 1
-                    continue
-                ov = check_heldout_overlap(row, heldout_idx)
-                if ov:
-                    dropped[ov] += 1
-                    continue
-                h = hashlib.sha256(sc.row_plain_text(row).encode()).hexdigest()
-                if h in seen_hashes:
-                    dropped["duplicate"] += 1
-                    continue
-                rid = str(row["id"])
-                if rid in seen_ids:
-                    rid = f"{rid}_{len(existing)}"
-                    row["id"] = rid
-                seen_ids.add(rid)
-                seen_hashes.add(h)
-                existing.append(row)
-                added += 1
-                if len(existing) >= count_per_track:
-                    break
-
-            shard_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in existing) + ("\n" if existing else ""), encoding="utf-8")
-            print(f"[{track}] batch {batch_idx + 1}: +{added} valid -> {len(existing)}/{count_per_track} (dropped={dict(dropped)})", flush=True)
-            batch_idx += 1
-            if mock_file is not None:
-                break
-
-        stats[track] = {"kept": len(existing), "dropped": dict(dropped), "path": str(shard_path)}
+                    teacher_url=teacher_url,
+                    teacher_api_key=teacher_api_key,
+                    mock_file=None,
+                    heldout_idx=heldout_idx,
+                ): t
+                for t in tracks
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                t = futs[fut]
+                stats[t] = fut.result()
+    else:
+        for t in tracks:
+            stats[t] = author_single_track(
+                t,
+                raw_dir=raw_dir,
+                count_per_track=count_per_track,
+                batch_size=batch_size,
+                model=model,
+                timeout_secs=timeout_secs,
+                teacher_url=teacher_url,
+                teacher_api_key=teacher_api_key,
+                mock_file=mock_file,
+                heldout_idx=heldout_idx,
+            )
     return stats
 
 
@@ -383,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     p_auth.add_argument("--model", default=DEFAULT_NEON_MODEL, help="Teacher model ID (open-weight model ID when --teacher-url is set, else agy model)")
     p_auth.add_argument("--teacher-url", default=os.environ.get("GHOST_AGENT_TEACHER_URL", ""), help="OpenAI-compatible endpoint for an Apache-2.0 open-weight teacher (e.g. Gemma-4-27B / Qwen3.5-27B on GCP)")
     p_auth.add_argument("--teacher-api-key", default=os.environ.get("GHOST_AGENT_TEACHER_API_KEY", ""), help="Optional bearer token for --teacher-url")
+    p_auth.add_argument("--workers", type=int, default=4, help="Parallel track workers (default: 4)")
     p_auth.add_argument("--timeout", type=int, default=360)
     p_auth.add_argument("--mock-file", type=Path, default=None)
 
@@ -407,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_secs=args.timeout,
             teacher_url=args.teacher_url,
             teacher_api_key=args.teacher_api_key,
+            workers=args.workers,
             mock_file=args.mock_file,
         )
         print(json.dumps(res, indent=2))
