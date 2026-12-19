@@ -55,37 +55,43 @@ done
 
 echo "=== 4. Launching detached training job on Colab L4 ==="
 LAUNCH_PY="$OUT/colab_launch_detached.py"
-cat > "$LAUNCH_PY" <<PYEOF
-import os, subprocess, textwrap
+python3 - "$LAUNCH_PY" "$BASE_MODEL" "$SLUG" "$QUANTS" <<'PYGEN'
+import json, sys
+from pathlib import Path
 
-runner = textwrap.dedent("""\\
-#!/usr/bin/env bash
+launch_py, base_model, slug, quants = sys.argv[1:5]
+runner = f"""#!/usr/bin/env bash
 set -uo pipefail
 LOG="/content/ghost_agent/out/train.log"
 mkdir -p /content/ghost_agent/out /content/ghost_agent/data
-exec > "\$LOG" 2>&1
+exec > "$LOG" 2>&1
 set -e
 tar -xzf /content/ghost_agent_bundle.tar.gz -C /content/ghost_agent
 mv /content/ghost_agent/train.jsonl /content/ghost_agent/val.jsonl /content/ghost_agent/data/
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 pip install -q --upgrade 'transformers>=4.52' peft accelerate safetensors sentencepiece gguf huggingface-hub tokenizers
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u /content/ghost_agent/train.py \\
-  --base-model "$BASE_MODEL" \\
-  --slug "$SLUG" \\
+  --base-model {base_model!r} \\
+  --slug {slug!r} \\
   --work-dir /content/ghost_agent/work \\
   --data-dir /content/ghost_agent/data \\
   --out-dir /content/ghost_agent/out \\
-  --quants "$QUANTS"
+  --quants {quants!r}
 ls -lh /content/ghost_agent/out/
-""")
+"""
 
-os.makedirs("/content/ghost_agent/out", exist_ok=True)
-with open("/content/run_ghost_agent.sh", "w") as f:
-    f.write(runner)
-os.chmod("/content/run_ghost_agent.sh", 0o755)
-cmd = 'nohup bash -c "/content/run_ghost_agent.sh; echo \\$? > /content/ghost_agent/out/EXIT_CODE" </dev/null >/dev/null 2>&1 & echo $!'
-print("DETACHED_PID=" + subprocess.check_output(cmd, shell=True, text=True).strip(), flush=True)
-PYEOF
+script = (
+    "import os, subprocess\n"
+    f"runner = {json.dumps(runner)}\n"
+    "os.makedirs('/content/ghost_agent/out', exist_ok=True)\n"
+    "with open('/content/run_ghost_agent.sh', 'w') as f:\n"
+    "    f.write(runner)\n"
+    "os.chmod('/content/run_ghost_agent.sh', 0o755)\n"
+    "cmd = 'nohup bash -c \"/content/run_ghost_agent.sh; echo \\\\$? > /content/ghost_agent/out/EXIT_CODE\" </dev/null >/dev/null 2>&1 & echo $!'\n"
+    "print('DETACHED_PID=' + subprocess.check_output(cmd, shell=True, text=True).strip(), flush=True)\n"
+)
+Path(launch_py).write_text(script, encoding="utf-8")
+PYGEN
 
 timeout --kill-after=10 60 "${COLAB[@]}" exec -s "$SESS" --timeout 45 -f "$LAUNCH_PY"
 
