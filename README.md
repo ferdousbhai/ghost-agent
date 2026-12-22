@@ -1,5 +1,7 @@
 # ghost-agent
 
+> **Moved:** This repository has been consolidated into **[`ferdousbhai/ghost-models`](https://github.com/ferdousbhai/ghost-models)** under [`agent/`](https://github.com/ferdousbhai/ghost-models/tree/main/agent) (full git history preserved). Archived here so existing links and commit references remain intact.
+
 Public, zero-PII dataset builder, Neon-as-Teacher ChatML distillation pipeline, BF16 LoRA trainer, 40-case held-out tool/chat eval harness, and GGUF exporter for [`ferdous/ghost-agent-4b-GGUF`](https://huggingface.co/ferdous/ghost-agent-4b-GGUF): a small (`2.33 GiB` `Q4_K_M`) local [Ghost](https://github.com/ferdousbhai/ghost) assistant model built for ordinary computers via `llama.cpp` and [omarchy-local-ai](https://github.com/ferdousbhai/omarchy-local-ai).
 
 ## Why a Dedicated 2B-4B Local Ghost Model
